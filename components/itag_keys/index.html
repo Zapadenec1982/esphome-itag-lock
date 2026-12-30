@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="uk"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Замок</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f5f3;--card:#fff;--tx:#1d2320;--mut:#5f6963;--ln:#dde1dc;--ac:#1f6b4a;--act:#fff;--bad:#b3362b}
+@media(prefers-color-scheme:dark){:root{--bg:#141816;--card:#1d2320;--tx:#e8ece9;--mut:#9aa59f;--ln:#313a35;--ac:#5cbf92;--act:#10231a;--bad:#f0857a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:16px}
+header{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px}
+h1{font-size:22px;margin:0}h2{font-size:17px;margin:0 0 8px}
+section{background:var(--card);border:1px solid var(--ln);border-radius:10px;padding:14px;margin-bottom:14px}
+.mut{color:var(--mut);font-size:14px}
+button,.btn{font:inherit;min-height:44px;padding:8px 14px;border-radius:8px;border:1px solid var(--ln);background:transparent;color:var(--tx);cursor:pointer;text-decoration:none;display:inline-block}
+button.main{background:var(--ac);border-color:var(--ac);color:var(--act);font-weight:600}
+button.bad{color:var(--bad)}button:disabled{opacity:.5}
+#open{width:100%;min-height:56px;font-size:18px}
+.row{display:flex;gap:8px;align-items:center;padding:10px 0;border-top:1px solid var(--ln);flex-wrap:wrap}
+.row>div{flex:1 1 180px;min-width:0;overflow-wrap:anywhere}
+input{font:inherit;min-height:44px;padding:8px 10px;border-radius:8px;border:1px solid var(--ln);background:var(--bg);color:var(--tx);flex:1 1 160px;min-width:0}
+.on{color:var(--ac)}
+.bar{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td{padding:6px 6px 6px 0;border-top:1px solid var(--ln);vertical-align:top}
+td:first-child{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--mut)}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 10px}.tabs [aria-pressed=true]{background:var(--ac);border-color:var(--ac);color:var(--act)}
+#msg{min-height:22px;margin:0 0 10px;color:var(--bad)}
+</style></head><body><main>
+<header><h1>Замок</h1><span class="mut" id="time"></span></header>
+<p id="msg" role="status"></p>
+<section><button class="main" id="open">Відкрити</button></section>
+<section><div class="bar"><h2>Брелоки</h2><span class="mut" id="count"></span></div><div id="keys"></div></section>
+<section><div class="bar"><h2>Додати брелок</h2><button id="learn">Шукати</button></div>
+<p class="mut" id="hint">Увімкни брелок (затисни кнопку до писку), від'єднай його від телефона і тримай біля замка.</p>
+<div id="found"></div></section>
+<section><div class="bar"><h2>Журнал</h2><a class="btn" id="file" href="/journal.csv?log=open">Завантажити файл</a></div>
+<div class="tabs" id="tabs"><button data-l="open" aria-pressed="true">Відкриття</button><button data-l="presence" aria-pressed="false">Прийшов / пішов</button><button data-l="event" aria-pressed="false">Події</button></div>
+<table><tbody id="log"></tbody></table></section>
+</main><script>
+const $=i=>document.getElementById(i),el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+let last='',lastF='';
+function msg(t){$('msg').textContent=t||''}
+async function post(u,d){msg();try{const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(d||{}).toString()});
+if(!r.ok)msg(await r.text()||'Помилка '+r.status);await load();return r.ok}catch(e){msg('Немає зв\'язку із замком')}}
+function btn(t,c,f){const b=el('button',c,t);b.onclick=f;return b}
+function row(t,s,on){const r=el('div','row'),d=el('div');d.append(el('div','',t),el('div','mut'+(on?' on':''),s));r.append(d);return r}
+const enc=new TextEncoder();
+function field(v,label){const i=el('input');i.value=v;i.placeholder='Назва брелока';i.setAttribute('aria-label',label);
+i.oninput=()=>{while(enc.encode(i.value).length>40)i.value=i.value.slice(0,-1)};return i}
+function busy(id){const a=document.activeElement;return $(id).contains(a)&&a.tagName==='INPUT'||[...$(id).querySelectorAll('input')].some(i=>i.value!==i.defaultValue)}
+function save(i,f){const n=i.value.trim();if(!n){msg('Вкажи назву брелока');i.focus();return}i.defaultValue=i.value=n;i.blur();last=lastF='';f(n)}
+function named(r,v,label,text,f){const i=field(v,label);i.defaultValue=v;const go=()=>save(i,f);i.onkeydown=e=>{if(e.key==='Enter')go()};r.append(i,btn(text,'main',go))}
+function draw(s){
+$('time').textContent=s.time||'час не синхронізовано';$('count').textContent=s.keys.length+' з '+s.max;
+const k=JSON.stringify(s.keys);if(k!==last&&!busy('keys')){last=k;$('keys').replaceChildren(...s.keys.map(x=>{
+const r=row(x.name,x.mac+' · '+(x.online?'на зв\'язку':'не поруч')+(x.battery>=0?' · батарея '+x.battery+'%':''),x.online);
+named(r,x.name,'Назва брелока '+x.mac,'Зберегти назву',n=>post('/api/rename',{mac:x.mac,name:n}));
+r.append(btn('Видалити','bad',()=>{if(confirm('Видалити «'+x.name+'»? Він більше не відкриє замок.'))post('/api/delete',{mac:x.mac})}));return r}));
+if(!s.keys.length)$('keys').append(el('p','mut','Жодного брелока не додано.'))}
+$('learn').disabled=s.learn>0;$('learn').textContent=s.learn>0?'Шукаю, '+s.learn+' с':'Шукати';
+const f=JSON.stringify(s.found);if(f!==lastF&&!busy('found')){lastF=f;$('found').replaceChildren(...s.found.sort((a,b)=>b.rssi-a.rssi).map(x=>{
+const r=row(x.mac,'сигнал '+x.rssi+' dBm'+(x.rssi>-60?', поруч':''));
+named(r,'','Назва нового брелока '+x.mac,'Додати',n=>post('/api/add',{mac:x.mac,name:n}));return r}))}}
+async function load(){try{const r=await fetch('/api/state');if(!r.ok)throw 0;draw(await r.json())}catch(e){msg('Немає зв\'язку із замком')}}
+let cur='open';
+async function log(){const w=cur;try{const t=await(await fetch('/api/journal?log='+w)).text();if(w!==cur)return;
+$('log').replaceChildren(...t.trim().split('\n').filter(Boolean).reverse().slice(0,40).map(l=>{const p=l.split(';'),r=el('tr');r.append(el('td','',p[0]),el('td','',p[1]+(p[2]?': '+p[2]:'')));return r}));if(!t.trim())$('log').append(el('tr')),$('log').lastChild.append(el('td','','Записів ще немає'))}catch(e){}}
+$('tabs').onclick=e=>{const b=e.target.closest('button');if(!b)return;cur=b.dataset.l;for(const x of $('tabs').children)x.setAttribute('aria-pressed',x===b);$('file').href='/journal.csv?log='+cur;log()};
+$('open').onclick=async()=>{const b=$('open');b.disabled=true;if(await post('/api/open')){b.textContent='Відкрито';setTimeout(log,500)}setTimeout(()=>{b.disabled=false;b.textContent='Відкрити'},3000)};
+$('learn').onclick=()=>post('/api/learn');
+load();log();setInterval(()=>{if(!document.hidden)load()},2000);setInterval(()=>{if(!document.hidden)log()},6000);
+</script></body></html>
