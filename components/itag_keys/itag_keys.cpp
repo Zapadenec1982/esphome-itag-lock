@@ -5,7 +5,6 @@
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <esp_spiffs.h>
 #include <nvs.h>
 #include "esphome/core/log.h"
@@ -181,23 +180,6 @@ void ItagSlot::after_connect_() {
 
 // ---------- ItagKeys ----------
 
-// Rotation needs stat(), rename() and remove(); checks them on a scratch file.
-static bool files_work() {
-  const char *a = "/journal/t0", *b = "/journal/t1";
-  remove(a);
-  remove(b);
-  FILE *f = fopen(a, "w");
-  if (f == nullptr)
-    return false;
-  fputs("test", f);
-  fclose(f);
-  struct stat st;
-  bool ok = stat(a, &st) == 0 && st.st_size == 4 && rename(a, b) == 0 && stat(a, &st) != 0 && stat(b, &st) == 0;
-  ok = remove(b) == 0 && ok;
-  ESP_LOGI(TAG, "Journal file check: %s", ok ? "ok" : "FAILED");
-  return ok;
-}
-
 void ItagKeys::setup() {
   esp_vfs_spiffs_conf_t conf = {
       .base_path = "/journal", .partition_label = "journal", .max_files = 4, .format_if_mount_failed = true};
@@ -205,8 +187,6 @@ void ItagKeys::setup() {
   this->fs_ok_ = err == ESP_OK;
   if (!this->fs_ok_)
     ESP_LOGE(TAG, "Journal storage failed: %s", esp_err_to_name(err));
-  if (this->fs_ok_ && !files_work())
-    ESP_LOGE(TAG, "Journal files cannot be renamed or removed");
   this->split_old_journal_();
   this->load_();
   this->journal_("запуск", "", 0);
@@ -215,7 +195,7 @@ void ItagKeys::setup() {
 }
 
 void ItagKeys::dump_config() {
-  ESP_LOGCONFIG(TAG, "iTag keys: %u of %u, journal %s", (unsigned) this->keys_.size(), (unsigned) this->max_keys_,
+  ESP_LOGCONFIG(TAG, "iTag keys: %u of %u, journal %s", (unsigned) this->keys_.size(), (unsigned) this->slots_.size(),
                 this->fs_ok_ ? "ok" : "FAILED");
 }
 
@@ -239,8 +219,8 @@ void ItagKeys::load_() {
       stored = true;
     nvs_close(h);
   }
-  if (this->keys_.size() > this->max_keys_)
-    this->keys_.resize(this->max_keys_);
+  if (this->keys_.size() > this->slots_.size())
+    this->keys_.resize(this->slots_.size());
   // Only a missing list gets the first key; a list the owner emptied stays empty.
   if (!stored && err == ESP_ERR_NVS_NOT_FOUND && this->first_mac_ != 0) {
     Key k{};
@@ -285,9 +265,22 @@ int ItagKeys::find_(uint64_t mac) const {
 void ItagKeys::loop() {
   {
     LockGuard g(this->lock_);
+    // Free the slots of deleted keys, then give every key without a slot a free one.
     for (auto *s : this->slots_) {
       if (s->wanted() != 0 && this->find_(s->wanted()) < 0)
-        s->want(0);  // the key was deleted
+        s->want(0);
+    }
+    for (auto &k : this->keys_) {
+      ItagSlot *free_slot = nullptr;
+      bool has = false;
+      for (auto *s : this->slots_) {
+        if (s->wanted() == k.mac)
+          has = true;
+        else if (s->wanted() == 0 && free_slot == nullptr)
+          free_slot = s;
+      }
+      if (!has && free_slot != nullptr)
+        free_slot->want(k.mac);
     }
   }
   for (auto *s : this->slots_)
@@ -325,33 +318,7 @@ void ItagKeys::on_press(uint64_t mac) {
   this->open_("відкрито брелоком", name, mac);
 }
 
-// Gives a tag that was just heard a connection slot: its own, a free one, or one whose tag is away.
-void ItagKeys::claim_slot_(uint64_t mac) {
-  ItagSlot *pick = nullptr;
-  for (auto *s : this->slots_) {
-    if (s->wanted() == mac)
-      return;
-    if (s->state() != espbt::ClientState::IDLE)
-      continue;
-    if (s->wanted() == 0) {
-      if (pick == nullptr || pick->wanted() != 0)
-        pick = s;
-    } else if (pick == nullptr) {
-      pick = s;
-    }
-  }
-  if (pick != nullptr)
-    pick->want(mac);
-}
-
 bool ItagKeys::parse_device(const espbt::ESPBTDevice &device) {
-  {
-    LockGuard g(this->lock_);
-    if (this->find_(device.address_uint64()) >= 0) {
-      this->claim_slot_(device.address_uint64());
-      return false;
-    }
-  }
   if (!this->learning_)
     return false;
   bool itag = false;
@@ -430,8 +397,7 @@ void ItagKeys::append_(int log, const std::vector<std::string> &lines) {
   struct stat st;
   if (stat(l.file, &st) == 0 && st.st_size > l.max) {
     remove(l.old);
-    if (rename(l.file, l.old) != 0)
-      remove(l.file);  // losing old lines is better than a full partition
+    rename(l.file, l.old);
   }
   FILE *f = fopen(l.file, "a");
   if (f == nullptr) {
@@ -445,49 +411,29 @@ void ItagKeys::append_(int log, const std::vector<std::string> &lines) {
     ESP_LOGE(TAG, "Journal write failed");
 }
 
-// Earlier firmware kept everything in one file and copied it to the separate logs at every start.
-// Rebuilds each log as the old lines once, then the lines that only the separate log has.
+// Earlier firmware kept everything in one file. Moves its lines to the separate logs once.
 void ItagKeys::split_old_journal_() {
   static const char *const ONE = "/journal/journal.csv";
-  static const char *const TMP = "/journal/tmp.csv";
-  struct stat st;
-  if (!this->fs_ok_ || stat(ONE, &st) != 0)
+  if (!this->fs_ok_)
     return;
-  LockGuard g(this->file_lock_);
+  FILE *f = fopen(ONE, "r");
+  if (f == nullptr)
+    return;
+  std::vector<std::string> split[LOG_COUNT];
   char buf[256];
+  while (fgets(buf, sizeof buf, f) != nullptr) {
+    std::string line = buf;
+    if (line.back() == '\n' && std::count(line.begin(), line.end(), ';') == 3)
+      split[log_of(line)].push_back(line);
+  }
+  fclose(f);
+  LockGuard g(this->file_lock_);
   for (int i = 0; i < LOG_COUNT; i++) {
-    std::vector<std::string> old;
-    FILE *in = fopen(ONE, "r");
-    FILE *out = fopen(TMP, "w");
-    if (in == nullptr || out == nullptr) {
-      if (in != nullptr)
-        fclose(in);
-      if (out != nullptr)
-        fclose(out);
-      return;
-    }
-    while (fgets(buf, sizeof buf, in) != nullptr) {
-      std::string line = buf;
-      if (line.back() == '\n' && std::count(line.begin(), line.end(), ';') == 3 && log_of(line) == i) {
-        fputs(buf, out);
-        old.push_back(std::move(line));
-      }
-    }
-    fclose(in);
-    in = fopen(LOGS[i].file, "r");
-    if (in != nullptr) {
-      while (fgets(buf, sizeof buf, in) != nullptr) {
-        if (std::find(old.begin(), old.end(), buf) == old.end())
-          fputs(buf, out);
-      }
-      fclose(in);
-    }
-    if (fclose(out) != 0)
-      return;
-    remove(LOGS[i].file);
-    rename(TMP, LOGS[i].file);
+    if (!split[i].empty())
+      this->append_(i, split[i]);
   }
   remove(ONE);
+  remove("/journal/old.csv");
 }
 
 int ItagKeys::change_(const std::string &op, uint64_t mac, const std::string &name, const char *&msg) {
@@ -503,7 +449,7 @@ int ItagKeys::change_(const std::string &op, uint64_t mac, const std::string &na
       if (i >= 0) {
         code = 409;
         msg = "Цей брелок уже додано";
-      } else if (this->keys_.size() >= this->max_keys_) {
+      } else if (this->keys_.size() >= this->slots_.size()) {
         code = 409;
         msg = "Немає вільного місця, видали старий брелок";
       } else {
@@ -670,7 +616,7 @@ bool ItagKeys::canHandle(AsyncWebServerRequest *request) const {
 }
 
 void ItagKeys::send_state_(AsyncWebServerRequest *request) {
-  std::string j = "{\"max\":" + std::to_string(this->max_keys_);
+  std::string j = "{\"max\":" + std::to_string(this->slots_.size());
   char when[ESPTime::STRFTIME_BUFFER_SIZE] = "";
   auto now = this->time_->now();
   if (now.is_valid())
