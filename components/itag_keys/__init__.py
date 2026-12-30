@@ -66,6 +66,9 @@ CONFIG_SCHEMA = cv.All(
 
 
 async def to_code(config):
+    # Every key slot registers its own GATT client. Bluedroid allows 8 in total and
+    # uses some itself, so slots above the fourth would fail with "no resources".
+    cg.add_build_flag("-DGATT_MAX_APPS=16")
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     await esp32_ble_tracker.register_ble_device(var, config)
