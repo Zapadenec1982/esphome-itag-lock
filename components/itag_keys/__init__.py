@@ -10,7 +10,11 @@ from esphome.components import (
     time,
     web_server_base,
 )
-from esphome.components.esp32 import add_partition, include_builtin_idf_component
+from esphome.components.esp32 import (
+    add_partition,
+    include_builtin_idf_component,
+    require_vfs_dir,
+)
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_MAC_ADDRESS, CONF_NAME, CONF_PASSWORD, CONF_TIME_ID, CONF_USERNAME
 
@@ -18,6 +22,7 @@ AUTO_LOAD = ["esp32_ble_client", "text_sensor", "web_server_base"]
 DEPENDENCIES = ["esp32_ble_tracker", "wifi"]
 
 CONF_MAX_KEYS = "max_keys"
+CONF_MAX_NEARBY = "max_nearby"
 CONF_SLOTS = "slots"
 CONF_FIRST_KEY = "first_key"
 CONF_ON_OPEN = "on_open"
@@ -34,7 +39,7 @@ SLOT_SCHEMA = esp32_ble_tracker.ESP_BLE_DEVICE_SCHEMA.extend(
 
 
 def _slots(config):
-    n = config[CONF_MAX_KEYS]
+    n = min(config[CONF_MAX_NEARBY], config[CONF_MAX_KEYS])
     esp32_ble.consume_connection_slots(n, "itag_keys")(config)
     web_server_base.add_httpd_clients(4, "itag_keys")
     return {**config, CONF_SLOTS: [SLOT_SCHEMA({}) for _ in range(n)]}
@@ -48,7 +53,9 @@ CONFIG_SCHEMA = cv.All(
             cv.Required(CONF_TIME_ID): cv.use_id(time.RealTimeClock),
             cv.Required(CONF_USERNAME): cv.All(cv.string_strict, cv.Length(min=1)),
             cv.Required(CONF_PASSWORD): cv.sensitive(cv.All(cv.string_strict, cv.Length(min=8))),
-            cv.Optional(CONF_MAX_KEYS, default=5): cv.int_range(min=1, max=8),
+            cv.Optional(CONF_MAX_KEYS, default=10): cv.int_range(min=1, max=20),
+            # Every nearby tag holds a connection; the ESP32 allows 9 at once
+            cv.Optional(CONF_MAX_NEARBY, default=9): cv.int_range(min=1, max=9),
             cv.Optional(CONF_FIRST_KEY): cv.Schema(
                 {
                     cv.Required(CONF_MAC_ADDRESS): cv.mac_address,
@@ -78,6 +85,7 @@ async def to_code(config):
     cg.add(var.set_web_base(base))
     cg.add(var.set_time(await cg.get_variable(config[CONF_TIME_ID])))
 
+    cg.add(var.set_max_keys(config[CONF_MAX_KEYS]))
     for conf in config[CONF_SLOTS]:
         slot = cg.new_Pvariable(conf[CONF_ID])
         await cg.register_component(slot, conf)
@@ -103,4 +111,6 @@ async def to_code(config):
         )
     )
     include_builtin_idf_component("spiffs")
+    # stat(), rename() and remove() fail without this; the journals need them to rotate
+    require_vfs_dir()
     add_partition("journal", "data", "spiffs", 0x20000)

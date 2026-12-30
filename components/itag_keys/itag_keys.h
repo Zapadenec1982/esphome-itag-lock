@@ -63,6 +63,7 @@ class ItagKeys : public Component, public espbt::ESPBTDeviceListener, public Asy
 
   void set_web_base(web_server_base::WebServerBase *b) { this->web_ = b; }
   void set_time(time::RealTimeClock *t) { this->time_ = t; }
+  void set_max_keys(size_t n) { this->max_keys_ = n; }
   void add_slot(ItagSlot *s) {
     s->set_hub(this);
     this->slots_.push_back(s);
@@ -101,6 +102,7 @@ class ItagKeys : public Component, public espbt::ESPBTDeviceListener, public Asy
   /// Adds, deletes or renames a key. Returns an HTTP status and sets msg.
   int change_(const std::string &op, uint64_t mac, const std::string &name, const char *&msg);
   void watch_();
+  void claim_slot_(uint64_t mac);  // lock_ held
   bool save_();  // lock_ held
   void journal_(const char *event, const std::string &who, uint64_t mac);
   void flush_journal_();
@@ -116,6 +118,7 @@ class ItagKeys : public Component, public espbt::ESPBTDeviceListener, public Asy
   web_server_base::WebServerBase *web_{nullptr};
   time::RealTimeClock *time_{nullptr};
   std::vector<ItagSlot *> slots_;
+  size_t max_keys_{10};
   Trigger<> open_trigger_;
   uint64_t first_mac_{0};
   const char *first_name_{nullptr};
