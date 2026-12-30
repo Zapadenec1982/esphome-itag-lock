@@ -689,29 +689,58 @@ void ItagKeys::send_file_(AsyncWebServerRequest *request) {
   httpd_resp_send_chunk(req, nullptr, 0);
 }
 
-void ItagKeys::send_tail_(AsyncWebServerRequest *request) {
-  const Log &log = LOGS[log_by_id(request->arg("log"))];
+std::string ItagKeys::tail_(int log) {
   std::string out;
-  if (this->fs_ok_) {
-    LockGuard g(this->file_lock_);
-    for (const char *path : {log.file, log.old}) {  // newest file first; the old one only fills up a short tail
-      if (out.size() >= 1024)
-        break;
-      FILE *f = fopen(path, "r");
-      if (f == nullptr)
-        continue;
-      fseek(f, 0, SEEK_END);
-      long size = ftell(f), from = std::max(0L, size - 4096);
-      fseek(f, from, SEEK_SET);
-      std::string part(size - from, 0);
-      part.resize(fread(part.data(), 1, part.size(), f));
-      fclose(f);
-      if (from > 0)
-        part.erase(0, part.find('\n') + 1);
-      out.insert(0, part);
-    }
+  if (!this->fs_ok_)
+    return out;
+  LockGuard g(this->file_lock_);
+  for (const char *path : {LOGS[log].file, LOGS[log].old}) {  // the old file only fills up a short tail
+    if (out.size() >= 1024)
+      break;
+    FILE *f = fopen(path, "r");
+    if (f == nullptr)
+      continue;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f), from = std::max(0L, size - 4096);
+    fseek(f, from, SEEK_SET);
+    std::string part(size - from, 0);
+    part.resize(fread(part.data(), 1, part.size(), f));
+    fclose(f);
+    if (from > 0)
+      part.erase(0, part.find('\n') + 1);
+    out.insert(0, part);
   }
-  auto *r = request->beginResponse(200, "text/plain; charset=utf-8", out);
+  return out;
+}
+
+void ItagKeys::send_tail_(AsyncWebServerRequest *request) {
+  auto *r = request->beginResponse(200, "text/plain; charset=utf-8", this->tail_(log_by_id(request->arg("log"))));
+  r->addHeader("Cache-Control", "no-store");
+  request->send(r);
+}
+
+// The last 15 lines of every log, newest first, for the Home Assistant REST integration.
+void ItagKeys::send_json_(AsyncWebServerRequest *request) {
+  std::string j = "{";
+  for (int i = 0; i < LOG_COUNT; i++) {
+    const std::string text = this->tail_(i);
+    j += std::string(i ? "," : "") + "\"" + LOGS[i].id + "\":[";
+    size_t end = text.size();
+    for (int n = 0; n < 15 && end > 0; n++) {
+      const size_t nl = end >= 2 ? text.rfind('\n', end - 2) : std::string::npos;
+      const size_t start = nl == std::string::npos ? 0 : nl + 1;
+      const std::string l = text.substr(start, end - 1 - start);
+      end = start;
+      const size_t a = l.find(';'), b = l.find(';', a + 1), c = l.find(';', b + 1);
+      if (a == std::string::npos || b == std::string::npos || c == std::string::npos)
+        continue;
+      j += std::string(j.back() == '[' ? "" : ",") + "{\"time\":\"" + l.substr(0, a) + "\",\"event\":\"" +
+           l.substr(a + 1, b - a - 1) + "\",\"who\":\"" + l.substr(b + 1, c - b - 1) + "\"}";
+    }
+    j += "]";
+  }
+  j += "}";
+  auto *r = request->beginResponse(200, "application/json", j);
   r->addHeader("Cache-Control", "no-store");
   request->send(r);
 }
@@ -730,6 +759,8 @@ void ItagKeys::handleRequest(AsyncWebServerRequest *request) {
       request->send(request->beginResponse(200, "text/html; charset=utf-8", ITAG_KEYS_HTML, ITAG_KEYS_HTML_LEN));
     } else if (url == "/api/state") {
       this->send_state_(request);
+    } else if (url == "/api/journal.json") {
+      this->send_json_(request);
     } else if (url == "/api/journal") {
       this->send_tail_(request);
     } else if (url == "/journal.csv") {

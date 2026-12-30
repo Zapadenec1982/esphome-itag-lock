@@ -109,6 +109,8 @@ class ItagKeys : public Component, public espbt::ESPBTDeviceListener, public Asy
   void send_state_(AsyncWebServerRequest *request);
   void send_file_(AsyncWebServerRequest *request);
   void send_tail_(AsyncWebServerRequest *request);
+  void send_json_(AsyncWebServerRequest *request);
+  std::string tail_(int log);
   int find_(uint64_t mac) const;  // lock_ held
 
   web_server_base::WebServerBase *web_{nullptr};
